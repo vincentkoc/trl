@@ -116,6 +116,12 @@ class SFTConfig(_BaseConfig):
             - `"chunked_nll"`: deprecated alias of `"nll"`, which computes the loss the same way. It will be removed in
               v2.0.0.
 
+        ce_skip_grad_norm_eps (`float`, *optional*, defaults to `0.0`):
+            Opt-in approximation for fused-head backward: omit tokens whose unweighted cross-entropy gradient L1
+            norm with respect to the transformed logits is below this threshold. Must be in `[0.0, 2.0)`; `0.0`
+            disables skipping. Forward losses are unchanged. The bound does not cover loss scaling, reductions,
+            the logit transformation, or model-parameter gradients. Custom losses and label smoothing that use
+            full logits do not use this optimization. Token compaction adds temporary storage and synchronization.
         activation_offloading (`bool`, *optional*, defaults to `False`):
             Whether to offload the activations to the CPU.
 
@@ -300,9 +306,9 @@ class SFTConfig(_BaseConfig):
         default=0.0,
         metadata={
             "help": (
-                "Optional certified L1 gradient-norm threshold for skipping backward recomputation in the fused LM "
-                "head on already-mastered tokens (||p - e_y||_1 == 2 * (1 - exp(-loss)) < eps). Set to 0.05 to skip "
-                "confident tokens during SFT; 0.0 (default) disables skipping."
+                "Approximate fused-head backward by omitting tokens whose unweighted cross-entropy gradient L1 "
+                "norm on transformed logits is below this threshold. Forward losses are unchanged; this is not a "
+                "bound on scaled losses or parameter gradients. Must be in [0.0, 2.0); 0.0 disables skipping."
             )
         },
     )

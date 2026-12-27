@@ -687,6 +687,229 @@ class TestChunkedLogProbFunction:
 
         torch.testing.assert_close(acc.double(), expected, atol=1e-3, rtol=1e-4)
 
+
+class TestChunkedLogProbSkipping:
+    # Run on CPU too: the torch fallback shares the compaction logic with Triton.
+    @pytest.mark.parametrize("source", ["hidden", "nan_grad", "inf_grad"])
+    def test_nonfinite_not_skipped(self, source):
+        hidden = torch.tensor([[12.0, 0.0]], device=torch_device, requires_grad=True)
+        weight = torch.eye(2, device=torch_device, requires_grad=True)
+        bias = torch.zeros(2, device=torch_device, requires_grad=True)
+        if source == "hidden":
+            with torch.no_grad():
+                hidden[0, 0] = float("nan")
+        coefficient = {"hidden": 1.0, "nan_grad": float("nan"), "inf_grad": float("inf")}[source]
+        grads = []
+        for eps in (0.0, 0.5):
+            lp, *_ = ChunkedLogProbFunction.apply(
+                hidden,
+                weight,
+                bias,
+                torch.zeros(1, device=torch_device, dtype=torch.long),
+                1.0,
+                1,
+                None,
+                1.0,
+                (),
+                None,
+                None,
+                None,
+                eps,
+            )
+            grads.append(torch.autograd.grad(lp, (hidden, weight, bias), torch.full_like(lp, coefficient)))
+        for actual, expected in zip(grads[1], grads[0], strict=True):
+            assert not torch.isfinite(expected).all()
+            torch.testing.assert_close(actual, expected, equal_nan=True)
+
+    def test_tiny_threshold(self):
+        # log(1 - eps / 2) rounds to zero here; log1p must retain the threshold.
+        hidden = torch.tensor([[40.0, 0.0]], device=torch_device, requires_grad=True)
+        weight = torch.eye(2, device=torch_device, requires_grad=True)
+        lp, *_ = ChunkedLogProbFunction.apply(
+            hidden,
+            weight,
+            None,
+            torch.zeros(1, device=torch_device, dtype=torch.long),
+            1.0,
+            1,
+            None,
+            1.0,
+            (),
+            None,
+            None,
+            None,
+            1e-17,
+        )
+        assert 0 < -lp.item() < 5e-18
+        (-lp.sum()).backward()
+        assert torch.count_nonzero(hidden.grad) == 0
+        assert torch.count_nonzero(weight.grad) == 0
+
+    @pytest.mark.parametrize("eps", [-0.1, 2.0, float("nan"), float("inf")])
+    def test_invalid_threshold_before_projection(self, eps):
+        hidden = torch.zeros(1, 2, device=torch_device)
+        with patch("trl.kernels.chunked_logprob.torch.mm") as mm:
+            with pytest.raises(ValueError, match="skip_grad_norm_eps"):
+                ChunkedLogProbFunction.apply(
+                    hidden,
+                    hidden,
+                    None,
+                    torch.zeros(1, device=torch_device, dtype=torch.long),
+                    1.0,
+                    1,
+                    None,
+                    1.0,
+                    (),
+                    None,
+                    None,
+                    None,
+                    eps,
+                )
+            mm.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("dtype", "autocast"),
+        [(torch.float32, False), (torch.float16, False), (torch.bfloat16, False), (torch.float32, True)],
+    )
+    @pytest.mark.parametrize("reduction", ["sum", "mean", "weighted"])
+    @pytest.mark.parametrize("softcap", [None, 3.0])
+    def test_compacted_backward(self, dtype, autocast, reduction, softcap):
+        torch.manual_seed(5)
+        hidden = torch.randn(7, 5, device=torch_device, dtype=dtype) * 0.1
+        labels = torch.arange(7, device=torch_device) % 5
+        hidden[:4] = torch.eye(5, device=torch_device, dtype=dtype)[labels[:4]] * 12
+        hidden.requires_grad_()
+        weight = torch.eye(5, device=torch_device, dtype=dtype, requires_grad=True)
+        bias = torch.zeros(5, device=torch_device, dtype=dtype, requires_grad=True)
+        coefficients = torch.ones(7, device=torch_device)
+        if reduction == "mean":
+            coefficients /= 7
+        elif reduction == "weighted":
+            coefficients = torch.tensor([2.0, -1.0, 0.0, 3.0, -0.5, 0.0, 4.0], device=torch_device)
+        outputs = []
+        with (
+            patch("trl.kernels.chunked_logprob.TOKEN_CHUNK_SIZE", 2),
+            torch.autocast(torch_device, dtype=torch.bfloat16, enabled=autocast),
+        ):
+            for eps in (0.0, 0.5):
+                outputs.append(
+                    ChunkedLogProbFunction.apply(
+                        hidden, weight, bias, labels, 0.7, 2, softcap, 2.0, (), None, None, None, eps
+                    )[0]
+                )
+        # Both forwards precede backward, which runs outside autocast with its saved compute dtype.
+        active = outputs[0].detach() <= math.log1p(-0.25)
+        assert active.any() and (~active).any()
+        expected = torch.autograd.grad(outputs[0], (hidden, weight, bias), coefficients * active)
+        actual = torch.autograd.grad(outputs[1], (hidden, weight, bias), coefficients)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        assert torch.count_nonzero(actual[0][~active]) == 0
+        for got, want in zip(actual, expected, strict=True):
+            assert got.dtype == dtype
+            torch.testing.assert_close(got, want, rtol=0.02, atol=0.002)
+
+    @pytest.mark.parametrize("auxiliary", ["entropy", "support", "scores"])
+    def test_auxiliary_gradients_disable_skipping(self, auxiliary):
+        hidden = torch.tensor([[12.0, 0.0], [0.0, 12.0]], device=torch_device, requires_grad=True)
+        weight = torch.eye(2, device=torch_device, requires_grad=True)
+        labels = torch.arange(2, device=torch_device)
+        ids = torch.tensor([[0, 1], [0, 1]], device=torch_device)
+        grads = []
+        for eps in (0.0, 1.9):
+            lp, entropy, *_, scores = ChunkedLogProbFunction.apply(
+                hidden,
+                weight,
+                None,
+                labels,
+                1.0,
+                1,
+                None,
+                1.0,
+                ("entropy",),
+                ids if auxiliary == "support" else None,
+                ids if auxiliary == "scores" else None,
+                None,
+                eps,
+            )
+            loss = lp.sum()
+            if auxiliary == "entropy":
+                loss = loss + entropy.sum()
+            elif auxiliary == "scores":
+                loss = loss + scores.sum()
+            grads.append(torch.autograd.grad(loss, (hidden, weight)))
+        for actual, expected in zip(grads[1], grads[0], strict=True):
+            assert torch.count_nonzero(expected) > 0
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("requires_grad", [(True, False, False), (False, True, True), (True, True, True)])
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_all_skipped_and_empty_gradients(self, requires_grad, empty):
+        n = 0 if empty else 2
+        hidden = (12 * torch.eye(2, device=torch_device)[:n]).requires_grad_(requires_grad[0])
+        weight = torch.eye(2, device=torch_device, requires_grad=requires_grad[1])
+        bias = torch.zeros(2, device=torch_device, requires_grad=requires_grad[2])
+        lp, *_ = ChunkedLogProbFunction.apply(
+            hidden, weight, bias, torch.arange(n, device=torch_device), 1.0, 1, None, 1.0, (), None, None, None, 0.5
+        )
+        (-lp.sum()).backward()
+        for tensor, required in zip((hidden, weight, bias), requires_grad, strict=True):
+            if required:
+                assert torch.count_nonzero(tensor.grad) == 0
+            else:
+                assert tensor.grad is None
+
+    @pytest.mark.parametrize("pre_shifted", [False, True])
+    def test_fused_head_dispatch(self, pre_shifted):
+        from trl.trainer.utils import add_fused_lm_head
+
+        torch.manual_seed(7)
+        config = transformers.GPT2Config(
+            vocab_size=8,
+            n_embd=8,
+            n_layer=1,
+            n_head=2,
+            resid_pdrop=0.0,
+            embd_pdrop=0.0,
+            attn_pdrop=0.0,
+        )
+        model = transformers.GPT2LMHeadModel(config).to(torch_device).eval()
+        ids = torch.tensor([[1, 2, 3, 4]], device=torch_device)
+        labels = ids.clone()
+        labels[0, 2] = -100
+        original_logits = model(ids).logits.detach()
+        add_fused_lm_head(model, skip_grad_norm_eps=1.99)
+        torch.testing.assert_close(model(ids).logits, original_logits, atol=0, rtol=0)
+        out = model(
+            ids,
+            **({"shift_labels": labels} if pre_shifted else {"labels": labels}),
+            fused_lm_head=True,
+            num_items_in_batch=11,
+        )
+        targets = labels if pre_shifted else labels[:, 1:]
+        logits = original_logits if pre_shifted else original_logits[:, :-1]
+        expected_loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="sum") / 11
+        torch.testing.assert_close(out.loss, expected_loss)
+        assert out.label_mask.sum() == (3 if pre_shifted else 2)
+        out.loss.backward()
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                assert torch.count_nonzero(parameter.grad) == 0
+
+    def test_default_matches_explicit_zero(self):
+        hidden = torch.tensor([[12.0, 0.0], [0.0, 12.0]], device=torch_device, requires_grad=True)
+        weight = torch.eye(2, device=torch_device, requires_grad=True)
+        args = (hidden, weight, None, torch.arange(2, device=torch_device), 1.0, 1)
+        implicit = ChunkedLogProbFunction.apply(*args)[0]
+        explicit = ChunkedLogProbFunction.apply(*args, None, 1.0, (), None, None, None, 0.0)[0]
+        torch.testing.assert_close(implicit, explicit, atol=0, rtol=0)
+        for actual, expected in zip(
+            torch.autograd.grad(implicit.sum(), (hidden, weight)),
+            torch.autograd.grad(explicit.sum(), (hidden, weight)),
+            strict=True,
+        ):
+            assert torch.count_nonzero(actual) > 0
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_certified_skip_grad_norm(self):
         """Tokens with ||p - e_y||_1 = 2*(1 - exp(logprob)) < eps get exact zero grad; active tokens match exact."""
         torch.manual_seed(0)

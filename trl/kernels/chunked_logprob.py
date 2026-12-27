@@ -493,6 +493,13 @@ class ChunkedLogProbFunction(torch.autograd.Function):
     first. Score ids are expected inside the support; the value at one outside it is not a log-probability.
 
     With `vocab_size`, only the first `vocab_size` rows of `weight` are scored, for heads padded beyond the vocabulary.
+
+    `skip_grad_norm_eps` in `[0.0, 2.0)` opts into an approximate backward; zero preserves the exact path. Tokens
+    with `2 * (1 - exp(logprob)) < eps` are omitted using the saved fp32 log-probabilities. This identity bounds the
+    unweighted cross-entropy gradient on transformed logits, not the gradient after loss scaling, the logit
+    transformation, or multiplication by hidden states/weights. Forward outputs and caller reductions are unchanged.
+    Support/score ids or an incoming entropy gradient disable skipping. Compaction needs temporary tensors and an
+    accelerator synchronization; its benefit depends on the workload and backend.
     """
 
     @staticmethod
@@ -512,6 +519,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         vocab_size: int | None = None,
         skip_grad_norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, ...]:
+        if not (0.0 <= skip_grad_norm_eps < 2.0):
+            raise ValueError(f"skip_grad_norm_eps must be in [0.0, 2.0), got {skip_grad_norm_eps}")
         # entropy is often computed for logging only (no grad required); without this, autograd would
         # materialize its incoming gradient as zeros and backward would waste compute on a no-op term
         ctx.set_materialize_grads(False)
@@ -643,8 +652,6 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.vocab = vocab
         ctx.kernel_args = kernel_args
-        if not (0.0 <= skip_grad_norm_eps < 2.0):
-            raise ValueError(f"skip_grad_norm_eps must be in [0.0, 2.0), got {skip_grad_norm_eps}")
         ctx.skip_grad_norm_eps = float(skip_grad_norm_eps)
         ctx.logit_scale, ctx.temperature, ctx.softcap = logit_scale, temperature, final_logit_softcapping
         ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
@@ -714,8 +721,10 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                 and support_ids is None
                 and score_ids is None
             ):
-                logp_thresh = math.log(1.0 - 0.5 * ctx.skip_grad_norm_eps)
-                active_mask = logprobs <= logp_thresh
+                logp_thresh = math.log1p(-0.5 * ctx.skip_grad_norm_eps)
+                # Keep non-finite rows and incoming gradients on the exact path: dropping them can hide
+                # numerical failures from AMP loss scaling and turn a non-finite update into a finite one.
+                active_mask = ~((logprobs > logp_thresh) & torch.isfinite(logprobs) & torch.isfinite(grad_logprobs))
                 active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
                 n_active = int(active_idx.numel())
                 if n_active == 0:

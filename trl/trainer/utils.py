@@ -1763,6 +1763,12 @@ def add_fused_lm_head(
             Per-token fields of [`FusedCausalLMOutput`] the kernel computes, among `"log_probs"`, `"entropy"`,
             `"log_sum_sq_probs"`, `"mean_logits"` and `"is_top1"`. The others are `None`. `log_probs` (and so `loss`)
             is always computed; each extra field costs a little on every call.
+        skip_grad_norm_eps (`float`, *optional*, defaults to `0.0`):
+            Opt-in approximation for backward. Omit tokens with `2 * (1 - p_target) < skip_grad_norm_eps`, the
+            unweighted cross-entropy gradient L1 norm on transformed logits. Must be in `[0.0, 2.0)`; `0.0` disables
+            skipping. Forward outputs and loss normalization are unchanged. This is not a bound on scaled losses
+            or parameter gradients. Skipping is disabled with support/score ids or an incoming entropy gradient.
+            Compaction requires temporary storage and a device synchronization on accelerators.
     """
     original_forward = model.forward
     text_config = model.config.get_text_config()
