@@ -687,6 +687,62 @@ class TestChunkedLogProbFunction:
 
         torch.testing.assert_close(acc.double(), expected, atol=1e-3, rtol=1e-4)
 
+    def test_certified_skip_grad_norm(self):
+        """Tokens with ||p - e_y||_1 = 2*(1 - exp(logprob)) < eps get exact zero grad; active tokens match exact."""
+        torch.manual_seed(0)
+        n, h, v = 32, 24, 128
+        weight = F.normalize(torch.randn(v, h, device=torch_device, dtype=torch.float32), dim=-1)
+        bias = torch.randn(v, device=torch_device, dtype=torch.float32) * 0.05
+        labels = torch.randint(0, v, (n,), device=torch_device)
+        hidden = torch.randn(n, h, device=torch_device, dtype=torch.float32) * 0.5
+        with torch.no_grad():
+            hidden[:16] = weight[labels[:16]] * 25.0
+
+        eps = 0.05
+        h_skip = hidden.clone().requires_grad_(True)
+        w_skip = weight.clone().requires_grad_(True)
+        b_skip = bias.clone().requires_grad_(True)
+        lp_skip, *_ = ChunkedLogProbFunction.apply(
+            h_skip, w_skip, b_skip, labels, 1.0, 48, None, 1.0, ("log_probs",), None, None, None, eps
+        )
+        (-lp_skip.mean()).backward()
+
+        active = lp_skip.detach() <= math.log(1.0 - 0.5 * eps)
+        assert active[:16].sum() == 0
+        assert active[16:].sum() > 0
+
+        h_ref = hidden.clone().requires_grad_(True)
+        w_ref = weight.clone().requires_grad_(True)
+        b_ref = bias.clone().requires_grad_(True)
+        logits = h_ref @ w_ref.t() + b_ref
+        lp_ref = F.log_softmax(logits, dim=-1).gather(1, labels.unsqueeze(1)).squeeze(1)
+        (-(lp_ref * active.float()).sum() / n).backward()
+
+        torch.testing.assert_close(lp_skip, lp_ref, atol=1e-5, rtol=1e-5)
+        assert torch.count_nonzero(h_skip.grad[~active]) == 0
+        torch.testing.assert_close(h_skip.grad[active], h_ref.grad[active], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(w_skip.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(b_skip.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+    def test_certified_skip_all_skipped_and_validation(self):
+        torch.manual_seed(1)
+        n, h, v = 8, 16, 64
+        weight = F.normalize(torch.randn(v, h, device=torch_device), dim=-1)
+        labels = torch.randint(0, v, (n,), device=torch_device)
+        hidden = (weight[labels] * 25.0).requires_grad_(True)
+        w = weight.clone().requires_grad_(True)
+        lp, *_ = ChunkedLogProbFunction.apply(
+            hidden, w, None, labels, 1.0, 32, None, 1.0, ("log_probs",), None, None, None, 0.5
+        )
+        (-lp.mean()).backward()
+        assert torch.count_nonzero(hidden.grad) == 0
+        assert torch.count_nonzero(w.grad) == 0
+
+        with pytest.raises(ValueError, match="skip_grad_norm_eps"):
+            ChunkedLogProbFunction.apply(
+                hidden, w, None, labels, 1.0, 32, None, 1.0, ("log_probs",), None, None, None, 2.0
+            )
+
 
 @require_torch_accelerator
 @require_triton

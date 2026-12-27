@@ -1299,6 +1299,7 @@ class SFTTrainer(_BaseTrainer):
         add_fused_lm_head(
             self.model.get_base_model() if is_peft_model(self.model) else self.model,
             outputs=("log_probs", "entropy", "is_top1"),
+            skip_grad_norm_eps=args.ce_skip_grad_norm_eps,
         )
 
         # Context parallelism can only express full causal attention: the per-layer attention mask is dropped

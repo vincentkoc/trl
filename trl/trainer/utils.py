@@ -1730,6 +1730,7 @@ def add_fused_lm_head(
     temperature: float = 1.0,
     cast_lm_head_to_fp32: bool = False,
     outputs: tuple[str, ...] = ("log_probs",),
+    skip_grad_norm_eps: float = 0.0,
 ) -> None:
     """
     Add a fused LM head to `model`: `model(..., labels=labels, fused_lm_head=True)` returns per-token log-probabilities
@@ -1873,6 +1874,7 @@ def add_fused_lm_head(
                     support_ids,
                     score_ids,
                     vocab_size,
+                    skip_grad_norm_eps,
                 )
         if compact:
             # `masked_scatter` keeps the output connected to the model even when no label is valid. This lets an

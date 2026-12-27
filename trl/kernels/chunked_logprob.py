@@ -510,6 +510,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         support_ids: torch.Tensor | None = None,  # [N, K]
         score_ids: torch.Tensor | None = None,  # [N, K]
         vocab_size: int | None = None,
+        skip_grad_norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, ...]:
         # entropy is often computed for logging only (no grad required); without this, autograd would
         # materialize its incoming gradient as zeros and backward would waste compute on a no-op term
@@ -642,6 +643,9 @@ class ChunkedLogProbFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.vocab = vocab
         ctx.kernel_args = kernel_args
+        if not (0.0 <= skip_grad_norm_eps < 2.0):
+            raise ValueError(f"skip_grad_norm_eps must be in [0.0, 2.0), got {skip_grad_norm_eps}")
+        ctx.skip_grad_norm_eps = float(skip_grad_norm_eps)
         ctx.logit_scale, ctx.temperature, ctx.softcap = logit_scale, temperature, final_logit_softcapping
         ctx.mark_non_differentiable(*(x for x in (log_sum_sq_probs, mean_logits, is_top1) if x is not None))
         return logprobs, entropy, log_sum_sq_probs, mean_logits, is_top1, score_log_probs
@@ -680,7 +684,6 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                 torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if needs_weight_grad else None
             )
             grad_bias = torch.zeros(bias.shape, device=bias.device, dtype=torch.float32) if needs_bias_grad else None
-            mm_buf = torch.empty((min(N, TOKEN_CHUNK_SIZE), chunk_size), device=hidden.device, dtype=compute_dtype)
             grad_logprobs = grad_logprobs.float().contiguous() if grad_logprobs is not None else None
             if grad_score is not None:
                 grad_score = grad_score.float().masked_fill(score_ids < 0, 0.0)
@@ -689,10 +692,72 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                 grad_score_other = grad_score.sum(-1)
             grad_entropy = grad_entropy.float().contiguous() if grad_entropy is not None else None
 
-            for token_start in range(0, N, TOKEN_CHUNK_SIZE):
-                token_end = min(token_start + TOKEN_CHUNK_SIZE, N)
+            # Certified L1 gradient-norm skipping: ||p - e_y||_1 == 2 * (1 - exp(logprob)).
+            # Skipping tokens with logprob > log(1 - eps / 2) certifies ||p - e_y||_1 < eps
+            # and avoids recomputing logits and backward GEMMs for already-mastered tokens.
+            active_idx = None
+            n_active = N
+            h_work, t_work, lz_work, slz_work, lp_work, ent_work, glp_work = (
+                hidden,
+                targets,
+                log_z,
+                support_log_z,
+                logprobs,
+                entropy,
+                grad_logprobs,
+            )
+            if (
+                ctx.skip_grad_norm_eps > 0.0
+                and grad_logprobs is not None
+                and grad_entropy is None
+                and grad_score is None
+                and support_ids is None
+                and score_ids is None
+            ):
+                logp_thresh = math.log(1.0 - 0.5 * ctx.skip_grad_norm_eps)
+                active_mask = logprobs <= logp_thresh
+                active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                n_active = int(active_idx.numel())
+                if n_active == 0:
+                    return (
+                        grad_hidden.to(hidden.dtype) if grad_hidden is not None else None,
+                        grad_weight.to(weight.dtype) if grad_weight is not None else None,
+                        grad_bias.to(bias.dtype) if grad_bias is not None else None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                if n_active < N:
+                    h_work = hidden.index_select(0, active_idx)
+                    t_work = targets.index_select(0, active_idx)
+                    lz_work = log_z.index_select(0, active_idx)
+                    slz_work = support_log_z.index_select(0, active_idx)
+                    lp_work = logprobs.index_select(0, active_idx)
+                    ent_work = entropy.index_select(0, active_idx)
+                    glp_work = grad_logprobs.index_select(0, active_idx)
+                else:
+                    active_idx = None
+
+            grad_hidden_work = (
+                torch.zeros((n_active, hidden.shape[1]), device=hidden.device, dtype=torch.float32)
+                if (grad_hidden is not None and active_idx is not None)
+                else grad_hidden
+            )
+            mm_buf = torch.empty(
+                (min(n_active, TOKEN_CHUNK_SIZE), chunk_size), device=hidden.device, dtype=compute_dtype
+            )
+
+            for token_start in range(0, n_active, TOKEN_CHUNK_SIZE):
+                token_end = min(token_start + TOKEN_CHUNK_SIZE, n_active)
                 n = token_end - token_start
-                hidden_chunk = hidden[token_start:token_end].to(compute_dtype)
+                hidden_chunk = h_work[token_start:token_end].to(compute_dtype)
                 for start in range(0, vocab, chunk_size):
                     end = min(start + chunk_size, vocab)
                     w_chunk = weight[start:end].to(compute_dtype)
@@ -725,18 +790,18 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     fold(
                         tile,
                         tile.stride(0),
-                        targets[token_start:token_end],
-                        log_z[token_start:token_end],
-                        support_log_z[token_start:token_end],
-                        logprobs[token_start:token_end],
-                        entropy[token_start:token_end],
-                        grad_logprobs[token_start:token_end] if grad_logprobs is not None else log_z,
-                        grad_entropy[token_start:token_end] if grad_entropy is not None else log_z,
-                        score_max[token_start:token_end],
-                        score_log_z[token_start:token_end],
-                        score_argmax[token_start:token_end],
-                        grad_score_sum[token_start:token_end] if grad_score is not None else log_z,
-                        grad_score_other[token_start:token_end] if grad_score is not None else log_z,
+                        t_work[token_start:token_end],
+                        lz_work[token_start:token_end],
+                        slz_work[token_start:token_end],
+                        lp_work[token_start:token_end],
+                        ent_work[token_start:token_end],
+                        glp_work[token_start:token_end] if glp_work is not None else lz_work,
+                        grad_entropy[token_start:token_end] if grad_entropy is not None else lz_work,
+                        score_max[token_start:token_end] if active_idx is None else lz_work[token_start:token_end],
+                        score_log_z[token_start:token_end] if active_idx is None else lz_work[token_start:token_end],
+                        score_argmax[token_start:token_end] if active_idx is None else t_work[token_start:token_end],
+                        grad_score_sum[token_start:token_end] if grad_score is not None else lz_work,
+                        grad_score_other[token_start:token_end] if grad_score is not None else lz_work,
                         support_mask,
                         support_mask.stride(0),
                         start,
@@ -749,17 +814,21 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     )
                     if grad_score is not None:
                         tile.scatter_add_(1, local, sparse_grad.to(tile.dtype))
-                    if grad_hidden is not None:
-                        _addmm_fp32(grad_hidden[token_start:token_end], tile, w_chunk)
+                    if grad_hidden_work is not None:
+                        _addmm_fp32(grad_hidden_work[token_start:token_end], tile, w_chunk)
                     if grad_weight is not None:
                         _addmm_fp32(grad_weight[start:end], tile.t(), hidden_chunk)
                     if grad_bias is not None:
                         grad_bias[start:end] += tile.sum(dim=0, dtype=torch.float32)
 
+            if grad_hidden is not None and active_idx is not None:
+                grad_hidden.index_copy_(0, active_idx, grad_hidden_work)
+
         return (
             grad_hidden.to(hidden.dtype) if grad_hidden is not None else None,
             grad_weight.to(weight.dtype) if grad_weight is not None else None,
             grad_bias.to(bias.dtype) if grad_bias is not None else None,
+            None,
             None,
             None,
             None,

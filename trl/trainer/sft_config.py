@@ -296,6 +296,16 @@ class SFTConfig(_BaseConfig):
             "choices": ["nll", "dft", "chunked_nll"],
         },
     )
+    ce_skip_grad_norm_eps: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Optional certified L1 gradient-norm threshold for skipping backward recomputation in the fused LM "
+                "head on already-mastered tokens (||p - e_y||_1 == 2 * (1 - exp(-loss)) < eps). Set to 0.05 to skip "
+                "confident tokens during SFT; 0.0 (default) disables skipping."
+            )
+        },
+    )
     activation_offloading: bool = field(
         default=False,
         metadata={"help": "Whether to offload the activations to the CPU."},
@@ -311,6 +321,8 @@ class SFTConfig(_BaseConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if not (0.0 <= self.ce_skip_grad_norm_eps < 2.0):
+            raise ValueError(f"ce_skip_grad_norm_eps must be in [0.0, 2.0), got {self.ce_skip_grad_norm_eps}")
         # The CLI passes the value as a string
         if isinstance(self.pad_to_multiple_of, str) and self.pad_to_multiple_of != "auto":
             self.pad_to_multiple_of = (
